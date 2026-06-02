@@ -46,6 +46,13 @@ export type PromoteResult = {
 
 const AUTO_APPLY_THRESHOLD = 0.8;
 
+/**
+ * Hard upper bound on `- [[link]]` lines under the "Relevant Notes" footer.
+ * Defends against historical bloat: even if an existing note's footer has
+ * dozens of links, the rewrite truncates to this many.
+ */
+export const MAX_FOOTER_LINKS = 5;
+
 const FOOTER_HEADINGS = ["Relevant Notes", "Areas"] as const;
 
 const TEMPLATE_PLACEHOLDER = /\{Content\s*[-—]/;
@@ -172,17 +179,40 @@ function formatFooters(areas: string[], links: string[]): string {
 
 /**
  * Inject footers with idempotency: parse existing, merge, dedupe, write once.
+ *
+ * Sanitization (OML-2):
+ * - New `links` come first in the merge order so fresh, ranked suggestions
+ *   win the cap over legacy footer bloat.
+ * - When `validTitles` is supplied, links whose target note is not in that
+ *   set are dropped — no placeholder/dangling wiki-links survive into footers.
+ * - The "Relevant Notes" list is hard-capped at MAX_FOOTER_LINKS regardless
+ *   of input length.
  */
 export function injectFooters(
   body: string,
   areas: string[],
-  links: string[]
+  links: string[],
+  validTitles?: Iterable<string>
 ): string {
   const existingAreas = parseFooter(body, "Areas");
   const existingLinks = parseFooter(body, "Relevant Notes");
 
   const mergedAreas = [...new Set([...existingAreas, ...areas])];
-  const mergedLinks = [...new Set([...existingLinks, ...links])];
+
+  // New links first → ranking from computePromotion survives the cap.
+  let mergedLinks = [...new Set([...links, ...existingLinks])];
+
+  if (validTitles !== undefined) {
+    const validSet =
+      validTitles instanceof Set
+        ? validTitles
+        : new Set<string>(validTitles);
+    mergedLinks = mergedLinks.filter((link) => validSet.has(link));
+  }
+
+  if (mergedLinks.length > MAX_FOOTER_LINKS) {
+    mergedLinks = mergedLinks.slice(0, MAX_FOOTER_LINKS);
+  }
 
   const cleanBody = stripFooters(body);
 
@@ -338,12 +368,20 @@ export function computePromotion(input: PromoteInput): PromoteResult {
   );
   changes.push(`assigned to area(s): ${suggestedAreas.join(", ")}`);
 
-  // 7. Inject footers (idempotent)
+  // 7. Inject footers (idempotent, capped, sanitized)
+  // Overrides first so explicit user links beat auto-suggestions when the
+  // cap bites. autoApplied is pre-sorted by confidence desc via suggestLinks.
   const allLinks = [
-    ...autoApplied.map((s) => s.title),
     ...(overrides.links ?? []),
+    ...autoApplied.map((s) => s.title),
   ];
-  updatedBody = injectFooters(updatedBody, suggestedAreas, allLinks);
+  const validTitleSet = new Set(existingTitles);
+  updatedBody = injectFooters(
+    updatedBody,
+    suggestedAreas,
+    allLinks,
+    validTitleSet
+  );
 
   // 8. Update frontmatter
   const updatedFrontmatter: Record<string, unknown> = {
